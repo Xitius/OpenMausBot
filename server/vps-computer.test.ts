@@ -37,6 +37,7 @@ import {
   VPS_IMAGE,
   VPS_MANAGED_LABEL,
   VPS_VIEWER_LABEL,
+  VPS_WORKSPACE_ROOT,
   vpsComputerAction,
   vpsComputerJoin,
   vpsDesktopConnection,
@@ -80,13 +81,16 @@ function fixture({
   container = true,
   running = true,
   managed = true,
-  mounts = false,
+  mounts = "scoped",
+  preflightFails = false,
   publicPorts = false,
   publishAllPorts = false,
   deviceRequests = false,
   networkMode = "default",
   containerImageId = IMAGE_ID,
   inspectedImageId = IMAGE_ID,
+  imageLayerVersion = IMAGE_LAYER_VERSION,
+  containerImageMatches = true,
   rebuiltImageId,
   containerId = CONTAINER_ID,
   privileged = false,
@@ -108,13 +112,16 @@ function fixture({
   container?: boolean;
   running?: boolean;
   managed?: boolean;
-  mounts?: boolean;
+  mounts?: "scoped" | "none" | "unsafe";
+  preflightFails?: boolean;
   publicPorts?: boolean;
   publishAllPorts?: boolean;
   deviceRequests?: boolean;
   networkMode?: string;
   containerImageId?: string;
   inspectedImageId?: string;
+  imageLayerVersion?: string;
+  containerImageMatches?: boolean;
   rebuiltImageId?: string;
   containerId?: string;
   privileged?: boolean;
@@ -140,22 +147,31 @@ function fixture({
     return provisioningArgs.find((arg) => arg.startsWith(`${flag}=`))?.slice(flag.length + 1) ?? "";
   };
   const calls: Array<{ args: string[]; options?: { input?: string; timeoutMs?: number } }> = [];
-  const state = { image, container, running, imageLabelsMatch, inspectedImageId, containerImageId };
+  const workspaceMounts = [
+    { Type: "bind", Source: `${VPS_WORKSPACE_ROOT}/shared`, Destination: "/home/cua/shared", RW: true, Propagation: "rprivate" },
+    { Type: "bind", Source: `${VPS_WORKSPACE_ROOT}/private/${name}`, Destination: "/home/cua/workspace", RW: true, Propagation: "rprivate" },
+  ];
+  const state = { image, container, running, imageLabelsMatch, inspectedImageId, imageLayerVersion, containerImageMatches, containerImageId, mounts };
   const runner: VpsCommandRunner = async (args, options) => {
     calls.push({ args, options });
+    if (args[0] === "ssh") {
+      if (preflightFails) throw new Error("BLOCKED: expected expansion UUID is not mounted");
+      return { stdout: "READY", stderr: "" };
+    }
     const command = args[2];
     if (command === "image") {
       // The real daemon phrases a clean absence this way; anything else reads as a transport failure.
       if (!state.image) throw new Error(`Error: No such image: ${VPS_IMAGE}`);
+      const requested = args.at(-1) ?? VPS_IMAGE;
       return {
         stdout: JSON.stringify([{
-          Config: { Labels: state.imageLabelsMatch ? {
+          Config: { Labels: state.imageLabelsMatch && (requested === VPS_IMAGE || requested === state.inspectedImageId || state.containerImageMatches) ? {
              [MANAGED_LABEL]: "1",
              [DRIVER_LABEL]: CUA_DRIVER_VERSION,
              [BASE_IMAGE_LABEL]: BASE_IMAGE_DIGEST,
-             [IMAGE_LAYER_LABEL]: IMAGE_LAYER_VERSION,
+             [IMAGE_LAYER_LABEL]: state.imageLayerVersion,
           } : { [MANAGED_LABEL]: "0" } },
-          Id: state.inspectedImageId,
+          Id: /^sha256:[a-f0-9]{64}$/i.test(requested) ? requested : state.inspectedImageId,
         }]),
         stderr: "",
       };
@@ -165,7 +181,7 @@ function fixture({
       return {
         stdout: JSON.stringify([{
           Config: {
-            Image: state.image ? VPS_IMAGE : "old-image",
+            Image: state.image ? state.containerImageId : "old-image",
             Env: [`VNC_PW=${argValue("VNC_PW") || "viewer-secret"}`],
             Labels: {
               [VPS_MANAGED_LABEL]: managed ? "1" : "0",
@@ -173,7 +189,7 @@ function fixture({
               [MANAGED_LABEL]: "1",
               [DRIVER_LABEL]: CUA_DRIVER_VERSION,
               [BASE_IMAGE_LABEL]: BASE_IMAGE_DIGEST,
-              [IMAGE_LAYER_LABEL]: IMAGE_LAYER_VERSION,
+              [IMAGE_LAYER_LABEL]: state.imageLayerVersion,
               [VPS_VIEWER_LABEL]: "1",
               ...(environmentId ? { [VPS_ENVIRONMENT_LABEL]: environmentId } : {}),
             },
@@ -181,7 +197,7 @@ function fixture({
            Id: containerId,
           Image: state.image ? state.containerImageId : "old-image-id",
           HostConfig: {
-            Binds: mounts ? ["/host:/container"] : [],
+            Binds: state.mounts === "unsafe" ? ["/host:/container"] : [],
             VolumesFrom: [],
             NetworkMode: networkMode,
             PortBindings: publicPorts ? { "6901/tcp": [{ HostIp: "0.0.0.0" }] } : {},
@@ -210,7 +226,7 @@ function fixture({
           NetworkSettings: {
             Networks: { [networkMode === "default" ? "bridge" : networkMode]: { IPAddress: "172.17.0.5" } },
           },
-          Mounts: mounts ? [{ Source: "/host", Destination: "/container" }] : [],
+          Mounts: state.mounts === "scoped" ? workspaceMounts : state.mounts === "unsafe" ? [{ Type: "bind", Source: "/host", Destination: "/container", RW: true }] : [],
           State: { Running: state.running },
         }]),
         stderr: "",
@@ -244,9 +260,12 @@ function fixture({
     if (command === "run") {
       state.container = true;
       state.running = true;
+      state.mounts = "scoped";
       state.containerImageId = args.at(-1) ?? state.containerImageId;
       return { stdout: `${name}\n`, stderr: "" };
     }
+    if (command === "commit") return { stdout: `${state.containerImageId}\n`, stderr: "" };
+    if (command === "rename") return { stdout: "", stderr: "" };
     if (command === "start") {
       state.running = true;
       return { stdout: `${name}\n`, stderr: "" };
@@ -256,8 +275,10 @@ function fixture({
       return { stdout: `${name}\n`, stderr: "" };
     }
     if (command === "rm") {
-      state.container = false;
-      state.running = false;
+      if (args.at(-1) === containerId) {
+        state.container = false;
+        state.running = false;
+      }
       return { stdout: `${name}\n`, stderr: "" };
     }
     throw new Error(`unexpected Docker command ${command}`);
@@ -273,7 +294,8 @@ function mockTransport(runner: VpsCommandRunner): void {
       kill: () => true,
     });
     queueMicrotask(() => {
-      void runner(args).then((output) => {
+      const hostPreflight = args.includes("/usr/local/sbin/babbage-expansion-preflight");
+      void (hostPreflight ? Promise.resolve({ stdout: "READY", stderr: "" }) : runner(args)).then((output) => {
         child.stdout.end(output.stdout);
         child.stderr.end(output.stderr);
         child.emit("close", 0, null);
@@ -323,7 +345,7 @@ describe("VPS computer", () => {
       imageMatches: true,
       managed: true,
       network: "private",
-      mounts: "none",
+      mounts: "scoped",
       security: "hardened",
       desktopReady: true,
       ready: true,
@@ -380,7 +402,7 @@ describe("VPS computer", () => {
   );
 
   it("refuses host mounts, public ports, and unowned containers", async () => {
-    const mounted = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ mounts: true }).runner);
+    const mounted = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ mounts: "unsafe" }).runner);
     expect(mounted.ready).toBe(false);
     expect(mounted.mounts).toBe("unsafe");
 
@@ -436,7 +458,7 @@ describe("VPS computer", () => {
     expect(autoRemove.ready).toBe(false);
     expect(autoRemove.security).toBe("unsafe");
 
-    const wrongImage = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ containerImageId: "c".repeat(64) }).runner);
+    const wrongImage = await vpsComputerStatus(CONFIG, BOT_ID, fixture({ containerImageId: `sha256:${"c".repeat(64)}`, containerImageMatches: false }).runner);
     expect(wrongImage.ready).toBe(false);
     expect(wrongImage.imageMatches).toBe(false);
 
@@ -463,7 +485,7 @@ describe("VPS computer", () => {
     expect(status.ready).toBe(true);
     const run = provision.calls.find(({ args }) => args[2] === "run")?.args ?? [];
     expect(run).toContain("--memory");
-    expect(run.join(" "), "a VPS desktop has no host mounts, so root may install packages there")
+    expect(run.join(" "), "the desktop has only its two scoped workspace mounts")
       .toContain("--cap-drop ALL --cap-add CHOWN --cap-add DAC_OVERRIDE --cap-add FOWNER --cap-add FSETID --cap-add SETGID --cap-add SETUID");
     expect(run).not.toContain("no-new-privileges");
     expect(run[run.indexOf("--pids-limit") + 1], "Firefox needs room for its threads").toBe(String(PIDS_LIMIT));
@@ -480,10 +502,99 @@ describe("VPS computer", () => {
     expect(run.join(" ")).toContain("--restart unless-stopped");
     expect(run).toContain("-e");
     expect(run.some((arg) => /^VNC_PW=[A-Za-z0-9_-]{8,}$/.test(arg))).toBe(true);
-    expect(run).not.toContain("--mount");
+    const mounts = run.flatMap((arg, index) => arg === "--mount" ? [run[index + 1]] : []);
+    expect(mounts).toEqual([
+      `type=bind,source=${VPS_WORKSPACE_ROOT}/shared,target=/home/cua/shared,bind-propagation=rprivate`,
+      `type=bind,source=${VPS_WORKSPACE_ROOT}/private/${vpsContainerName(BOT_ID)},target=/home/cua/workspace,bind-propagation=rprivate`,
+    ]);
+    expect(provision.calls.find(({ args }) => args[0] === "ssh")?.args).toEqual([
+      "ssh", "production-vps", "sudo", "-n", "/usr/local/sbin/babbage-expansion-preflight",
+      "--expected-uuid", "3680d874-2806-4d8a-92b0-a39c2035b87f", "--min-free-gib", "30", "--ensure-dirs",
+      `${VPS_WORKSPACE_ROOT}/shared`, `${VPS_WORKSPACE_ROOT}/private/${vpsContainerName(BOT_ID)}`,
+    ]);
     expect(run).not.toContain("-p");
     const build = provision.calls.find(({ args }) => args[2] === "build");
     expect(build?.args.slice(2)).toEqual(["build", "--force-rm", "-t", VPS_IMAGE, "-"]);
+  });
+
+  it("preserves an owned legacy writable layer while adding scoped workspaces", async () => {
+    const legacy = fixture({ mounts: "none" });
+    const status = await vpsComputerAction("provision", CONFIG, BOT_ID, legacy.runner);
+    expect(status.ready).toBe(true);
+    const commands = legacy.calls.filter(({ args }) => args[0] !== "ssh").map(({ args }) => args[2]);
+    expect(commands).toEqual(expect.arrayContaining(["commit", "rename", "run", "rm"]));
+    expect(commands.indexOf("commit")).toBeLessThan(commands.indexOf("rename"));
+    expect(commands.indexOf("stop")).toBeLessThan(commands.indexOf("commit"));
+    expect(commands.indexOf("rename")).toBeLessThan(commands.indexOf("run"));
+    const run = legacy.calls.find(({ args }) => args[2] === "run")?.args ?? [];
+    expect(run.at(-1)).toBe(IMAGE_ID);
+    expect(run.filter((arg) => arg === "--mount")).toHaveLength(2);
+  });
+
+  it("migrates the host's v10 legacy image without changing its image layer label", async () => {
+    const newerImageId = `sha256:${"c".repeat(64)}`;
+    const legacy = fixture({ mounts: "none", imageLayerVersion: "10", containerImageId: newerImageId });
+    const status = await vpsComputerAction("provision", CONFIG, BOT_ID, legacy.runner);
+    expect(status.ready).toBe(true);
+    const run = legacy.calls.find(({ args }) => args[2] === "run")?.args ?? [];
+    expect(run.at(-1)).toBe(newerImageId);
+    expect(run[run.indexOf("--label") + 1]).toBe(`${VPS_MANAGED_LABEL}=1`);
+    expect(run).toContain(`${IMAGE_LAYER_LABEL}=10`);
+  });
+
+  it("restores a stopped legacy container if workspace recreation fails", async () => {
+    const legacy = fixture({ mounts: "none" });
+    const runner: VpsCommandRunner = async (args, options) => {
+      if (args[2] === "run") throw new Error("simulated recreation failure");
+      return legacy.runner(args, options);
+    };
+    await expect(vpsComputerAction("provision", CONFIG, BOT_ID, runner)).rejects.toThrow("simulated recreation failure");
+    const commands = legacy.calls.filter(({ args }) => args[0] !== "ssh").map(({ args }) => args[2]);
+    expect(commands.indexOf("stop")).toBeLessThan(commands.indexOf("commit"));
+    expect(commands.indexOf("rename")).toBeGreaterThan(commands.indexOf("commit"));
+    expect(commands.at(-1)).toBe("start");
+    expect(legacy.state.running).toBe(true);
+  });
+
+  it("does not roll back a ready migration when cleanup of the stopped backup is ambiguous", async () => {
+    const legacy = fixture({ mounts: "none" });
+    const runner: VpsCommandRunner = async (args, options) => {
+      const result = await legacy.runner(args, options);
+      if (args[2] === "rm" && args.at(-1)?.includes("-pre-expansion-")) throw new Error("lost cleanup response");
+      return result;
+    };
+    expect((await vpsComputerAction("provision", CONFIG, BOT_ID, runner)).ready).toBe(true);
+    expect(legacy.calls.some(({ args }) => args[2] === "rm" && args.at(-1)?.includes("-pre-expansion-"))).toBe(true);
+  });
+
+  it("restores the legacy container when the rename response is lost", async () => {
+    const legacy = fixture({ mounts: "none" });
+    let loseResponse = true;
+    const runner: VpsCommandRunner = async (args, options) => {
+      const result = await legacy.runner(args, options);
+      if (args[2] === "rename" && args[4]?.includes("-pre-expansion-") && loseResponse) {
+        loseResponse = false;
+        throw new Error("lost rename response");
+      }
+      return result;
+    };
+    await expect(vpsComputerAction("provision", CONFIG, BOT_ID, runner)).rejects.toThrow("lost rename response");
+    const renames = legacy.calls.filter(({ args }) => args[2] === "rename");
+    expect(renames.length).toBeGreaterThan(1);
+    expect(legacy.calls.at(-1)?.args[2]).toBe("start");
+    expect(legacy.state.running).toBe(true);
+  });
+
+  it("blocks provision before Docker mutation when expansion preflight fails", async () => {
+    const blocked = fixture({ image: false, container: false, preflightFails: true });
+    await expect(vpsComputerAction("provision", CONFIG, BOT_ID, blocked.runner)).rejects.toThrow(/BLOCKED/);
+    expect(blocked.calls.some(({ args }) => args[0] !== "ssh")).toBe(false);
+  });
+
+  it("blocks start before Docker mutation when expansion preflight fails", async () => {
+    const blocked = fixture({ running: false, preflightFails: true });
+    await expect(vpsComputerAction("start", CONFIG, BOT_ID, blocked.runner)).rejects.toThrow(/BLOCKED/);
+    expect(blocked.calls.some(({ args }) => args[0] !== "ssh")).toBe(false);
   });
 
   it("uses the image id produced by a rebuild", async () => {
@@ -627,7 +738,8 @@ describe("VPS computer", () => {
 
     expect((await vpsComputerAction("provision", config, BOT_ID, runner)).ready).toBe(true);
     expect(fake.calls.some(({ args }) => args[2] === "run")).toBe(true);
-    expect(fake.calls.every(({ args }) => args[1] === "ssh://original-vps")).toBe(true);
+    expect(fake.calls.filter(({ args }) => args[0] !== "ssh").every(({ args }) => args[1] === "ssh://original-vps")).toBe(true);
+    expect(fake.calls.find(({ args }) => args[0] === "ssh")?.args[1]).toBe("original-vps");
   });
 
   it("mounts the official Cua MCP server through the tiny remote exec bridge", () => {
@@ -1015,7 +1127,7 @@ describe("VPS computer", () => {
     };
     expect((await vpsComputerAction("provision", CONFIG, BOT_ID, runner)).ready).toBe(true);
     expect(attempts).toBe(2);
-    expect(fake.calls.every(({ args }) => ["image", "inspect", "exec"].includes(args[2]!))).toBe(true);
+    expect(fake.calls.filter(({ args }) => args[0] !== "ssh").every(({ args }) => ["image", "inspect", "exec"].includes(args[2]!))).toBe(true);
   });
 
   it("bounds inspection retries and never replays a failed lifecycle command", async () => {
@@ -1049,7 +1161,7 @@ describe("VPS computer", () => {
   );
 
   it("removes a managed container even when its image is incompatible, then provisions fresh", async () => {
-    const stale = fixture({ containerImageId: `sha256:${"c".repeat(64)}` });
+    const stale = fixture({ containerImageId: `sha256:${"c".repeat(64)}`, containerImageMatches: false });
     expect((await vpsComputerStatus(CONFIG, BOT_ID, stale.runner)).imageMatches).toBe(false);
     await expect(vpsComputerAction("provision", CONFIG, BOT_ID, stale.runner)).rejects.toThrow(/incompatible|unsafe/);
 

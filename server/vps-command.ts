@@ -1,4 +1,4 @@
-import { DATA_DIR } from "./config.ts";
+import { DATA_DIR, isValidSshAlias } from "./config.ts";
 import { augmentedPath } from "./env-path.ts";
 import { killCliTree, spawnCli } from "./procs.ts";
 import { ensureVpsSshMaster, prepareVpsSsh } from "./vps-ssh.ts";
@@ -44,12 +44,16 @@ function tailCollector() {
 export async function defaultRunner(args: string[], options: VpsCommandOptions = {}): Promise<{ stdout: string; stderr: string }> {
   const ssh = prepareVpsSsh(DATA_DIR, augmentedPath());
   const deadline = Date.now() + (options.timeoutMs ?? 120_000);
-  const destination = args[0] === "-H" && args[1]?.startsWith("ssh://") ? args[1].slice(6) : null;
+  const hostCommand = args[0] === "ssh";
+  const destination = hostCommand
+    ? args[1]
+    : args[0] === "-H" && args[1]?.startsWith("ssh://") ? args[1].slice(6) : null;
+  if (hostCommand && (!destination || !isValidSshAlias(destination))) throw new Error("invalid VPS SSH config alias");
   if (destination) await ensureVpsSshMaster(ssh, destination, Math.min(30_000, deadline - Date.now()));
   if (Date.now() >= deadline) throw new Error("Docker-over-SSH command timed out");
   return new Promise((resolve, reject) => {
     // Docker's SSH transport runs the first `ssh` on PATH: the app's shim, which shares one connection.
-    const child = spawnCli("docker", args, {
+    const child = spawnCli(hostCommand ? "ssh" : "docker", hostCommand ? args.slice(1) : args, {
       shell: false,
       env: { ...process.env, PATH: ssh.path },
       stdio: ["pipe", "pipe", "pipe"],

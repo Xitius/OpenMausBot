@@ -31,6 +31,13 @@ import { SPAWNED_PROXIES } from "./proxy-paths.ts";
 import { dockerCliMissing, dockerCliMissingProblem } from "./vps-hints.ts";
 
 export const VPS_IMAGE = CUA_IMAGE;
+export const VPS_WORKSPACE_ROOT = "/mnt/ada-oracle-expansion/openmausbot";
+const VPS_EXPANSION_UUID = "3680d874-2806-4d8a-92b0-a39c2035b87f";
+const VPS_EXPANSION_PREFLIGHT = "/usr/local/sbin/babbage-expansion-preflight";
+const VPS_SHARED_WORKSPACE_HOST = `${VPS_WORKSPACE_ROOT}/shared`;
+const VPS_PRIVATE_WORKSPACE_HOST = `${VPS_WORKSPACE_ROOT}/private`;
+const VPS_WORKSPACE_GUEST = "/home/cua/workspace";
+const VPS_SHARED_WORKSPACE_GUEST = "/home/cua/shared";
 export const VPS_MANAGED_LABEL = "com.openmausbot.vps";
 export const VPS_CONTAINER_LABEL = "com.openmausbot.container";
 export const VPS_ENVIRONMENT_LABEL = "com.openmausbot.environment";
@@ -106,7 +113,7 @@ export interface VpsComputerStatus {
   managed: boolean;
   container: "running" | "stopped" | "missing";
   network: "private" | "unsafe" | "unknown";
-  mounts: "none" | "unsafe" | "unknown";
+  mounts: "scoped" | "none" | "unsafe" | "unknown";
   security: "hardened" | "unsafe" | "unknown";
   desktopReady: boolean;
   desktop_error: string | null;
@@ -118,6 +125,7 @@ export interface VpsComputerStatus {
   container_name: string;
   container_id: string | null;
   image_id: string | null;
+  image_layer_version: string | null;
 }
 
 export interface ManagedVpsOwner {
@@ -301,6 +309,7 @@ function emptyStatus(botId: string, alias: string | null): VpsComputerStatus {
     container_name: vpsContainerName(botId),
     container_id: null,
     image_id: null,
+    image_layer_version: null,
   };
 }
 
@@ -333,15 +342,38 @@ function viewerPassword(env: string[] | undefined): string | null {
   return value && /^[A-Za-z0-9_-]{8,128}$/.test(value) ? value : null;
 }
 
-function hasNoHostMounts(detail: {
+function vpsWorkspaceMounts(detail: {
   Mounts?: unknown;
   HostConfig?: { Binds?: string[] | null; VolumesFrom?: string[] | null };
-}): boolean {
-  return (
-    Array.isArray(detail.Mounts) &&
-    detail.Mounts.length === 0 &&
+}, containerName: string): "scoped" | "none" | "unsafe" {
+  const mounts = Array.isArray(detail.Mounts) ? detail.Mounts as Array<{
+    Type?: unknown;
+    Source?: unknown;
+    Destination?: unknown;
+    RW?: unknown;
+    Propagation?: unknown;
+  }> : [];
+  const expected = new Map([
+    [VPS_SHARED_WORKSPACE_HOST, VPS_SHARED_WORKSPACE_GUEST],
+    [`${VPS_PRIVATE_WORKSPACE_HOST}/${containerName}`, VPS_WORKSPACE_GUEST],
+  ]);
+  const scoped = (
+    mounts.length === expected.size &&
+    mounts.every((mount) => mount.Type === "bind" && mount.RW === true && mount.Propagation === "rprivate" &&
+      expected.get(String(mount.Source)) === mount.Destination) &&
     (!detail.HostConfig?.Binds || detail.HostConfig.Binds.length === 0) &&
     (!detail.HostConfig?.VolumesFrom || detail.HostConfig.VolumesFrom.length === 0)
+  );
+  if (scoped) return "scoped";
+  return mounts.length === 0 && (!detail.HostConfig?.Binds || detail.HostConfig.Binds.length === 0) &&
+    (!detail.HostConfig?.VolumesFrom || detail.HostConfig.VolumesFrom.length === 0) ? "none" : "unsafe";
+}
+
+function vpsImageLabelsMatch(labels: Record<string, string> | undefined): boolean {
+  // shortcut: retain the host's verified v10 layer in committed workspaces until containers are rebased on the pinned image.
+  return imageLabelsMatch(labels) || (
+    labels?.[MANAGED_LABEL] === "1" && labels?.[DRIVER_LABEL] === CUA_DRIVER_VERSION &&
+    labels?.[BASE_IMAGE_LABEL] === BASE_IMAGE_DIGEST && labels?.[IMAGE_LAYER_LABEL] === "10"
   );
 }
 
@@ -369,7 +401,8 @@ function statusProblem(status: VpsComputerStatus): string | null {
   if (!status.imageMatches) return "The VPS container uses an incompatible or untrusted OpenMausBot image";
   if (!status.managed) return "The VPS container name is occupied by a container OpenMausBot did not create";
   if (status.network === "unsafe") return "The VPS container uses an unapproved network or publishes ports; refusing to use it";
-  if (status.mounts === "unsafe") return "The VPS container has host mounts; refusing to use it";
+  if (status.mounts === "none") return "The VPS container needs expansion workspaces; provision it to migrate its writable layer";
+  if (status.mounts === "unsafe") return "The VPS container has unexpected mounts; refusing to use it";
   if (status.security === "unsafe") return "The VPS container has unsupported privilege, isolation, or automatic-removal settings";
   if (status.container === "stopped") return "The OpenMausBot VPS container is stopped";
   if (status.desktop_error) return `The VPS Cua desktop failed to start: ${status.desktop_error}`;
@@ -399,6 +432,7 @@ async function computeVpsComputerStatus(
   };
 
   let inspectedImageId: string | null = null;
+  let inspectedImageLabels: Record<string, string> | undefined;
   try {
     const inspected = JSON.parse((await inspect(["image", "inspect", VPS_IMAGE])).stdout) as Array<{
       Id?: string;
@@ -409,10 +443,11 @@ async function computeVpsComputerStatus(
     status.daemonUp = true;
     const image = inspected[0];
     const labels = image?.Config?.Labels ?? image?.config?.Labels ?? image?.config?.labels;
+    inspectedImageLabels = labels;
     const imageId = image?.Id ?? image?.id;
     inspectedImageId = imageId && IMAGE_ID.test(imageId) ? imageId : null;
     status.image_id = inspectedImageId;
-    status.image = Boolean(inspectedImageId) && imageLabelsMatch(labels);
+    status.image = Boolean(inspectedImageId) && vpsImageLabelsMatch(labels);
   } catch (error) {
     const message = error instanceof Error ? error.message : String(error);
     if (!isMissingObjectMessage(message)) {
@@ -445,13 +480,25 @@ async function computeVpsComputerStatus(
     const containerId = detail?.Id ?? detail?.id;
     status.container_id = containerId && CONTAINER_ID.test(containerId) ? containerId : null;
     status.container = detail?.State?.Running ? "running" : "stopped";
+    let containerImageId = inspectedImageId;
+    let containerImageLabels = inspectedImageLabels;
+    if (status.image && detail?.Image && IMAGE_ID.test(detail.Image) && detail.Image !== inspectedImageId) {
+      const image = JSON.parse((await inspect(["image", "inspect", detail.Image])).stdout) as Array<{
+        Id?: string; Config?: { Labels?: Record<string, string> };
+      }>;
+      containerImageId = image[0]?.Id && IMAGE_ID.test(image[0].Id) ? image[0].Id : null;
+      containerImageLabels = image[0]?.Config?.Labels;
+    }
+    status.image_layer_version = containerImageLabels?.[IMAGE_LAYER_LABEL] ?? null;
+    status.image = status.image || Boolean(containerImageId && vpsImageLabelsMatch(containerImageLabels));
     status.imageMatches =
-      status.image &&
       Boolean(status.container_id) &&
-      (detail?.Config?.Image === VPS_IMAGE || detail?.Config?.Image === inspectedImageId) &&
-      Boolean(inspectedImageId) &&
-      detail?.Image === inspectedImageId &&
-      imageLabelsMatch(labels) &&
+      (detail?.Config?.Image === VPS_IMAGE || detail?.Config?.Image === containerImageId) &&
+      Boolean(containerImageId) &&
+      detail?.Image === containerImageId &&
+      vpsImageLabelsMatch(containerImageLabels) &&
+      vpsImageLabelsMatch(labels) &&
+      labels?.[IMAGE_LAYER_LABEL] === containerImageLabels?.[IMAGE_LAYER_LABEL] &&
       labels?.[VPS_VIEWER_LABEL] === VIEWER_VERSION;
     const environmentLabel = labels?.[VPS_ENVIRONMENT_LABEL];
     status.managed =
@@ -460,7 +507,7 @@ async function computeVpsComputerStatus(
       (environmentLabel === undefined || environmentLabel === vpsEnvironmentId());
     if (status.managed && status.container_id) raisePidsLimit(status.container_id, detail?.HostConfig?.PidsLimit, run);
     status.network = hasNoPublishedPorts(detail?.HostConfig, detail?.NetworkSettings?.Networks) ? "private" : "unsafe";
-    status.mounts = hasNoHostMounts(detail ?? {}) ? "none" : "unsafe";
+    status.mounts = vpsWorkspaceMounts(detail ?? {}, status.container_name);
     status.security = dockerSecurityIsHardened(detail?.HostConfig, { restartPolicy: "any" })
       ? "hardened"
       : "unsafe";
@@ -481,7 +528,7 @@ async function computeVpsComputerStatus(
       status.imageMatches &&
       status.managed &&
       status.network === "private" &&
-      status.mounts === "none" &&
+      status.mounts === "scoped" &&
       status.security === "hardened";
     if (canProbe && containerRef) {
       try {
@@ -722,11 +769,14 @@ export function vpsContainerRunArgs(
   containerName: string,
   imageRef = VPS_IMAGE,
   viewerSecret = randomBytes(18).toString("base64url"),
+  imageLayerVersion = IMAGE_LAYER_VERSION,
 ): string[] {
   if (!CONTAINER_NAME.test(containerName) || (imageRef !== VPS_IMAGE && !IMAGE_ID.test(imageRef))) {
     throw new Error("invalid managed VPS container or image reference");
   }
-  if (!/^[A-Za-z0-9_-]{8,128}$/.test(viewerSecret)) throw new Error("invalid managed VPS viewer secret");
+  if (!/^[A-Za-z0-9_-]{8,128}$/.test(viewerSecret) || ![IMAGE_LAYER_VERSION, "10"].includes(imageLayerVersion)) {
+    throw new Error("invalid managed VPS viewer secret or image layer");
+  }
   return [
     "run",
     "-d",
@@ -747,7 +797,11 @@ export function vpsContainerRunArgs(
     "--label",
     `${BASE_IMAGE_LABEL}=${BASE_IMAGE_DIGEST}`,
     "--label",
-    `${IMAGE_LAYER_LABEL}=${IMAGE_LAYER_VERSION}`,
+    `${IMAGE_LAYER_LABEL}=${imageLayerVersion}`,
+    "--mount",
+    `type=bind,source=${VPS_SHARED_WORKSPACE_HOST},target=${VPS_SHARED_WORKSPACE_GUEST},bind-propagation=rprivate`,
+    "--mount",
+    `type=bind,source=${VPS_PRIVATE_WORKSPACE_HOST}/${containerName},target=${VPS_WORKSPACE_GUEST},bind-propagation=rprivate`,
     "--memory",
     "4g",
     "--memory-swap",
@@ -761,7 +815,7 @@ export function vpsContainerRunArgs(
     "private",
     "--cgroupns",
     "private",
-    // No host mounts, so root in this desktop can install packages without reaching the host's files.
+    // These are the only host directories this desktop can reach.
     ...desktopCapArgs("docker"),
     "--shm-size",
     "512m",
@@ -774,13 +828,24 @@ export function vpsContainerRunArgs(
   ];
 }
 
+async function preflightVpsExpansion(alias: string, containerName: string, runner: VpsCommandRunner) {
+  await runner([
+    "ssh", alias, "sudo", "-n", VPS_EXPANSION_PREFLIGHT,
+    "--expected-uuid", VPS_EXPANSION_UUID,
+    "--min-free-gib", "30",
+    "--ensure-dirs",
+    VPS_SHARED_WORKSPACE_HOST,
+    `${VPS_PRIVATE_WORKSPACE_HOST}/${containerName}`,
+  ], { timeoutMs: 30_000 });
+}
+
 function assertUsableContainer(status: VpsComputerStatus) {
   if (
     !status.image ||
     !status.imageMatches ||
     !status.managed ||
     status.network !== "private" ||
-    status.mounts !== "none" ||
+    status.mounts !== "scoped" ||
     status.security !== "hardened"
   ) {
     throw Object.assign(new Error(status.problem ?? "The existing VPS container is unsafe or incompatible"), {
@@ -829,7 +894,7 @@ async function waitForVpsReady(
       !status.managed ||
       status.container !== "running" ||
       status.network !== "private" ||
-      status.mounts !== "none" ||
+      status.mounts !== "scoped" ||
       status.security !== "hardened"
     ) {
       return status;
@@ -971,6 +1036,7 @@ export async function vpsComputerAction(
   const operation = async () => {
     invalidateVpsStatus(key);
     try {
+      if (action === "provision" || action === "start") await preflightVpsExpansion(alias, vpsContainerName(botId), runner);
       const before = await computeVpsComputerStatus(cfg, botId, runner);
       if (!before.daemonUp) throw Object.assign(new Error(before.problem ?? "Docker over SSH is not reachable"), { status: 409 });
       if (action === "provision" && before.ready) return before;
@@ -987,6 +1053,45 @@ export async function vpsComputerAction(
           }
           if (!imageRef) throw Object.assign(new Error("The prepared VPS image could not be identified"), { status: 409 });
           await run(vpsContainerRunArgs(before.container_name, imageRef));
+        } else if (before.mounts === "none") {
+          if (!before.managed || !before.imageMatches || before.network !== "private" || before.security !== "hardened" || !before.container_id) {
+            throw Object.assign(new Error("The existing VPS container cannot be migrated safely"), { status: 409 });
+          }
+          stopDesktopTunnel(botId);
+          const wasRunning = before.container === "running";
+          if (wasRunning) {
+            try { await run(["stop", containerRef]); }
+            catch (error) { await run(["start", containerRef]).catch(() => undefined); throw error; }
+          }
+          let committed: string;
+          try {
+            committed = (await run(["commit", before.container_id])).stdout.trim();
+            if (!IMAGE_ID.test(committed)) throw Object.assign(new Error("The VPS could not preserve the existing writable layer"), { status: 502 });
+          } catch (error) {
+            if (wasRunning) await run(["start", containerRef]).catch(() => undefined);
+            throw error;
+          }
+          const backupName = `${before.container_name}-pre-expansion-${randomBytes(4).toString("hex")}`;
+          let renamed = false;
+          try {
+            await run(["rename", containerRef, backupName]);
+            renamed = true;
+            await run(vpsContainerRunArgs(before.container_name, committed, undefined, before.image_layer_version ?? IMAGE_LAYER_VERSION));
+            const migrated = await waitForVpsReady(cfg, botId, runner);
+            if (!migrated.ready) throw Object.assign(new Error(migrated.problem ?? "The migrated VPS desktop did not become ready"), { status: 502 });
+            // The new writable layer is committed; cleanup failure must never roll back a ready desktop.
+            await run(["rm", "-f", backupName]).catch(() => undefined);
+            return migrated;
+          } catch (error) {
+            if (renamed) {
+              await run(["rm", "-f", before.container_name]).catch(() => undefined);
+              await run(["rm", "-f", before.container_name]).catch(() => undefined);
+            }
+            await run(["rename", backupName, before.container_name]).catch(() => undefined);
+            await run(["rename", backupName, before.container_name]).catch(() => undefined);
+            if (wasRunning) await run(["start", before.container_name]).catch(() => undefined);
+            throw error;
+          }
         } else {
           assertUsableContainer(before);
           if (before.container === "stopped") await run(["start", containerRef]);

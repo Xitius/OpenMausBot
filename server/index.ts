@@ -6044,8 +6044,9 @@ async function selectableComputers(bot: BotRecord) {
           const status = canWorkOnCloud(cloudEngine(instance)) ? await vps.vpsComputerStatus(vpsConfigForBot(cfg, bot), bot.id) : null;
           ready = status?.ready === true;
           canStart = Boolean(status?.daemonUp && status.managed && status.container === "stopped" &&
-            status.image && status.imageMatches && status.network === "private" && status.mounts === "none" && status.security === "hardened");
-          canCreate = Boolean(status?.configured && status.daemonUp && status.container === "missing");
+            status.image && status.imageMatches && status.network === "private" && status.mounts === "scoped" && status.security === "hardened");
+          canCreate = Boolean(status?.configured && status.daemonUp && (status.container === "missing" ||
+            (status.managed && status.imageMatches && status.network === "private" && status.mounts === "none" && status.security === "hardened")));
           ownDesktopAwaitsUpdate ||= vpsDesktopOutdated(status);
           reason = status?.problem ? `${status.problem}${vpsDesktopOutdated(status) ? `. ${VPS_OUTDATED_HINT}` : ""}` : reason;
         } else if (boat.boatConfigured(cfg) && canWorkOnCloud(cloudEngine(instance))) {
