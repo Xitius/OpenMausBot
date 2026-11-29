@@ -13,6 +13,10 @@ vi.mock("./procs.ts", async () => ({
   ...(await vi.importActual<typeof import("./procs.ts")>("./procs.ts")),
   killCliTree: stopMock,
 }));
+vi.mock("./vps-ssh.ts", async () => ({
+  ...(await vi.importActual<typeof import("./vps-ssh.ts")>("./vps-ssh.ts")),
+  ensureVpsSshMaster: vi.fn().mockResolvedValue(undefined),
+}));
 
 import { defaultRunner, dockerCliInstallCommand } from "./vps-computer.ts";
 import { resolveCliSpawn } from "./env-path.ts";
@@ -60,6 +64,17 @@ describe("default VPS command runner", () => {
       stdio: ["pipe", "pipe", "pipe"],
       ...(process.platform === "win32" ? { windowsHide: true } : { detached: true }),
     });
+  });
+
+  it("runs the expansion preflight through the same SSH alias without a shell", async () => {
+    const child = fakeChild();
+    const result = defaultRunner(["ssh", "production-vps", "sudo", "-n", "/usr/local/sbin/babbage-expansion-preflight"]);
+    await vi.waitFor(() => expect(spawnMock).toHaveBeenCalled());
+    child.stdout.write("READY");
+    child.emit("close", 0, null);
+    await expect(result).resolves.toEqual({ stdout: "READY", stderr: "" });
+    const resolved = resolveCliSpawn("ssh", ["production-vps", "sudo", "-n", "/usr/local/sbin/babbage-expansion-preflight"]);
+    expect(spawnMock).toHaveBeenCalledWith(resolved.command, resolved.args, expect.objectContaining({ shell: false }));
   });
 
   it("turns stdin EPIPE into a rejected command instead of an unhandled error", async () => {
